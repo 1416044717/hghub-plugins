@@ -1,7 +1,7 @@
 export const meta = {
   id: '91porn',
   name: '91porn',
-  version: '1.1.8',
+  version: '1.1.10',
   protocol: 1,
   description: '91porn：分类、搜索、详情、MP4 播放与账号登录。验证码在内置网页完成（需支持网页登录的新版 HGhub）；主站与 sp2026 镜像独立登录。',
   author: 'community',
@@ -19,22 +19,6 @@ export const meta = {
 const SITE = 'https://91porn.com';
 const MIRROR = 'https://sp2026.com';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-// 主站 91porn.com 有 Cloudflare 人机验证：cf_clearance 绑定「过验证时那一刻的 UA」，差一个版本号就 403。
-// 插件拿不到 WKWebView 的 UA，只能在 403 时按候选逐个试，命中后记下来（同一会话内不再试）。
-const UA_KEY = '91porn:ua:v1';
-const SAFARI_UA = (function () {
-  // 覆盖 iOS 16~27 的主/次版本；只有首次遇到 403 验证页时才会逐个试，命中后缓存，不会反复消耗
-  const out = [];
-  for (let major = 27; major >= 16; major--) {
-    for (let minor = 6; minor >= 0; minor -= 6) {
-      const v = major + '_' + minor;
-      out.push('Mozilla/5.0 (iPhone; CPU iPhone OS ' + v + ' like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/' +
-        major + '.' + minor + ' Mobile/15E148 Safari/604.1');
-    }
-  }
-  return out;
-})();
-
 const CATEGORIES = [
   { id: 'latest', label: '最近更新', q: '' },
   { id: 'ori', label: '91原创', q: 'category=ori&viewtype=basic' },
@@ -51,7 +35,7 @@ const CATEGORIES = [
 ];
 
 export default function (hg) {
-  // 主站若返回 403，自动切到已配置的 sp2026 镜像；报告 2026-11-27 实测主站 403、镜像 200。
+  // 仅网络和上游故障可切换；访问限制、人工验证不重试。
   // endpoint.current 仍保留用户所选线路，自动切换只在本次插件实例内生效。
   let autoOrigin = '', accountOriginMem = '', accountEpoch = 0;
   const ACCOUNT_ORIGIN = '91porn:accountOrigin:v1';
@@ -73,26 +57,13 @@ export default function (hg) {
 
   // 免责声明页只是一个链接，index.php / v.php 可直接访问；语言靠 Cookie language=cn_CN 切到简体中文标题。
   // 游客仍显式选择语言；登录后必须去掉显式 Cookie，否则会覆盖宿主的网页登录会话。
-  let uaOverride = '';
+  function headers() { return { 'User-Agent': UA, Referer: origin() + '/' }; }
 
-  function headers(target) {
-    const isMain = !!(target && target.origin === SITE);
-    return { 'User-Agent': isMain && uaOverride ? uaOverride : UA, Referer: origin() + '/' };
-  }
-
-  async function loadUa() {
-    if (uaOverride) return uaOverride;
-    try {
-      if (!hg.storage || !hg.storage.get) return '';
-      const v = await hg.storage.get(UA_KEY);
-      if (v && typeof v === 'object' && v.origin === SITE && typeof v.ua === 'string') uaOverride = v.ua;
-      else if (typeof v === 'string' && v.indexOf('iPhone') >= 0) uaOverride = v;
-    } catch (e) {}
-    return uaOverride;
-  }
-
-  function isChallenge(res) {
-    return !!res && res.status === 403 && /Just a moment|安全验证|challenge|cf-chl|cf-browser-verification/i.test(String(res.data || ''));
+  function requireInteraction(res) {
+    const html = String(res.data || '');
+    if (/<title[^>]*>\s*(?:Just a moment|安全验证|Attention Required!|Access denied)|cf-chl-|id=["']challenge-form|\/cdn-cgi\/challenge-platform/i.test(html)) {
+      fail('INTERACTION_REQUIRED', '站点需要人工验证。请从插件账号打开同站网页登录，完成验证、登录后重试分类。');
+    }
   }
 
   function fail(code, message, extra) {
@@ -109,10 +80,8 @@ export default function (hg) {
     // guest:true 强制匿名会话（不注入宿主账号 Cookie），用于额度耗尽后的 7 天外降级
     const forceGuest = !!(extra && extra.guest === true);
     const useAccount = !forceGuest && ((saved && target.origin === saved) || (extra && extra.account === true && knownOrigin(target.origin)));
-    if (target.origin === SITE) await loadUa();
-    const build = function (ua) {
-      const h = headers(target);
-      if (ua) h['User-Agent'] = ua;
+    const build = function () {
+      const h = headers();
       if (useAccount) h['Accept-Language'] = 'zh-CN,zh;q=0.9,en;q=0.5';
       else h.Cookie = 'language=cn_CN';
       if (extra && extra.referer) h.Referer = extra.referer;
@@ -130,25 +99,9 @@ export default function (hg) {
       if (extra && extra.body !== undefined) { req.method = 'POST'; req.body = extra.body; req.retry = 0; }
       return req;
     };
-    const res = await hg.http.fetch(build(''));
-    // 主站 Cloudflare：cf_clearance 与过验证时的 UA 绑定，换 UA 逐试，命中即记住
-    if (target.origin === SITE && isChallenge(res) && hg.storage && hg.storage.set) {
-      const tried = [uaOverride || UA];
-      for (let i = 0; i < SAFARI_UA.length; i++) {
-        const ua = SAFARI_UA[i];
-        if (tried.indexOf(ua) >= 0) continue;
-        tried.push(ua);
-        if (ctx && ctx.signal && ctx.signal.aborted) fail('CANCELLED', '调用已取消');
-        let r2;
-        try { r2 = await hg.http.fetch(build(ua)); } catch (e) { continue; }
-        if (r2 && !isChallenge(r2) && r2.ok) {
-          uaOverride = ua;
-          try { await hg.storage.set(UA_KEY, { origin: SITE, ua: ua }); } catch (e) {}
-          if (hg.log && hg.log.info) hg.log.info('主站人机验证已通过（UA ' + ua.slice(-40) + '）');
-          return r2;
-        }
-      }
-    }
+    const res = await hg.http.fetch(build());
+    if (ctx && ctx.signal && ctx.signal.aborted) fail('CANCELLED', '调用已取消');
+    if (res.status === 403 || res.ok) requireInteraction(res);
     return res;
   }
 
@@ -173,6 +126,8 @@ export default function (hg) {
       try {
         // 每站最多 6 秒、不在坏站原地重试，给镜像及后续解析留出调用预算。
         const res = await request(base + parsed.pathname + parsed.search, ctx, { referer: base + '/', timeoutMs: 6000, retry: 0 });
+        if (res.status === 403) fail('INTERACTION_REQUIRED', '站点拒绝访问（HTTP 403），请检查该站访问权限或从插件账号重新网页登录。');
+        if (res.status === 429) fail('RATE_LIMITED', '站点请求过于频繁，请稍后重试');
         if (res.ok) {
           // 不把「200 的人机验证/空页」记成健康线路。
           const body = String(res.data || '');
@@ -183,7 +138,7 @@ export default function (hg) {
           if (i && hg.log && hg.log.info) hg.log.info('主线路不可用，已自动切换到 ' + base);
           return res.data;
         }
-        const retryable = [403, 408, 429].indexOf(res.status) >= 0 || res.status >= 500;
+        const retryable = res.status === 408 || res.status >= 500;
         if (!retryable) fail(res.status === 404 ? 'NOT_FOUND' : res.status === 401 ? 'AUTH_REQUIRED' : 'UPSTREAM_CHANGED', '页面请求失败（HTTP ' + res.status + '），不自动换站');
         fail('UPSTREAM_ERROR', '页面暂时不可用（HTTP ' + res.status + '）');
       } catch (e) {
@@ -555,19 +510,140 @@ export default function (hg) {
 
   function guessFormat(url) { return /\.m3u8(\?|$)/i.test(url) ? 'hls' : 'progressive'; }
 
-  // iOS/Safari 的硬件解码只支持 8 位 H.264；站内约 5% 的视频是 High 10（10 位），WebKit 直接报
-  // MEDIA_ERR_SRC_NOT_SUPPORTED。读文件头前 4KB 里的 avcC（实测 60 部都在第 546~558 字节），profile_idc=110 即 10 位。
-  // 探测失败（超时/网络）一律放行，宁可让播放器去试，也不误杀能播的视频。
-  async function avcProfile(url, ctx) {
-    try {
-      const res = await hg.http.fetch({ url, headers: Object.assign({ Range: 'bytes=0-4095' }, streamHeaders()), responseType: 'bytes', timeoutMs: 6000, maxBytes: 64 * 1024, signal: ctx && ctx.signal });
-      if (!res.ok && res.status !== 206) return 0;
-      const b = res.data;
-      for (let i = 0; i + 8 < b.length; i++) {
-        if (b[i] === 0x61 && b[i + 1] === 0x76 && b[i + 2] === 0x63 && b[i + 3] === 0x43) return b[i + 5];   // 'avcC' 后：version, profile_idc
+  // 只读有界 MP4 元数据；不在任意字节中搜索 avcC（mdat/字幕也可能含同名文本）。
+  function mp4Codec(b) {
+    function u32(p) { return b[p] * 16777216 + b[p + 1] * 65536 + b[p + 2] * 256 + b[p + 3]; }
+    function tag(p) { return String.fromCharCode(b[p], b[p + 1], b[p + 2], b[p + 3]); }
+    function spsDepth(p, end, profile) {
+      if (end - p < 5 || (b[p] & 31) !== 7 || b[p + 1] !== profile) return null;
+      const rbsp = [];
+      for (let i = p + 1, zeros = 0; i < end; i++) {
+        const v = b[i];
+        if (zeros >= 2 && v === 3) { zeros = 0; continue; }
+        rbsp.push(v); zeros = v === 0 ? zeros + 1 : 0;
       }
-    } catch (_) {}
-    return 0;
+      let bit = 24;
+      function read() { if (bit >= rbsp.length * 8) throw Error('short SPS'); return (rbsp[bit >> 3] >> (7 - (bit++ & 7))) & 1; }
+      function ue() { let n = 0; while (!read()) { if (++n > 24) throw Error('invalid SPS'); } let v = 1; while (n--) v = v * 2 + read(); return v - 1; }
+      try {
+        ue(); // seq_parameter_set_id
+        if ([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].indexOf(profile) < 0) return 8;
+        const chroma = ue(); if (chroma > 3) return null;
+        if (chroma === 3) read();
+        const luma = ue(), chromaDepth = ue();
+        return luma <= 6 && chromaDepth <= 6 ? 8 + Math.max(luma, chromaDepth) : null;
+      } catch (_) { return null; }
+    }
+    function walk(start, end, path) {
+      for (let p = start; p + 8 <= end;) {
+        let size = u32(p), head = 8;
+        const type = tag(p + 4);
+        if (size === 1) {
+          if (p + 16 > end) break;
+          size = u32(p + 8) * 4294967296 + u32(p + 12); head = 16;
+          if (!Number.isSafeInteger(size)) break;
+        } else if (size === 0) size = end - p;
+        if (size < head) break;
+        const stop = p + size, available = Math.min(stop, end), data = p + head;
+        const next = { '': 'moov', moov: 'trak', trak: 'mdia', mdia: 'minf', minf: 'stbl', stbl: 'stsd' }[path];
+        let found = null;
+        if (type === next) found = walk(data + (type === 'stsd' ? 8 : 0), available, type);
+        else if (path === 'stsd' && ['avc1', 'avc3', 'hvc1', 'hev1'].indexOf(type) >= 0 && data + 78 <= available) {
+          found = walk(data + 78, available, type);
+        } else if ((path === 'hvc1' || path === 'hev1') && type === 'hvcC' && stop <= end && size >= head + 23 && b[data] === 1) {
+          found = { codec: 'hevc' };
+        } else if ((path === 'avc1' || path === 'avc3') && type === 'avcC' && stop <= end && size >= head + 7 && b[data] === 1 && (b[data + 4] & 252) === 252 && (b[data + 5] & 224) === 224) {
+          const profile = b[data + 1], count = b[data + 5] & 31;
+          let q = data + 6, depth = null, valid = count > 0;
+          for (let i = 0; i < count && valid; i++) {
+            if (q + 2 > stop) { valid = false; break; }
+            const n = b[q] * 256 + b[q + 1]; q += 2;
+            if (!n || q + n > stop) { valid = false; break; }
+            const d = spsDepth(q, q + n, profile);
+            if (d !== null) depth = depth === null ? d : Math.max(depth, d);
+            q += n;
+          }
+          if (valid && q < stop) {
+            const pps = b[q++]; valid = pps > 0;
+            for (let i = 0; i < pps && valid; i++) {
+              if (q + 2 > stop) { valid = false; break; }
+              const n = b[q] * 256 + b[q + 1]; q += 2;
+              if (!n || q + n > stop) valid = false;
+              q += n;
+            }
+            if (valid) found = { codec: 'h264', profile: profile, depth: depth };
+          }
+        }
+        if (found) return found;
+        if (stop > end) break;
+        p = stop;
+      }
+      return null;
+    }
+    return walk(0, b.length, '');
+  }
+
+  // 固定字段的本地诊断：不记录 URL、请求头、正文、账号或原始异常消息。
+  // 使用宿主现成插件日志/诊断导出，用户可在本人已登录 App 内重试原条目后导出。
+  function codecDiagnostic(stage, fields) {
+    if (hg.log && hg.log.info) hg.log.info('91codec20 ' + JSON.stringify(Object.assign({ stage: stage }, fields)));
+  }
+
+  async function probeCodec(url, ctx) {
+    if (ctx && ctx.signal && ctx.signal.aborted) fail('CANCELLED', '调用已取消');
+    const remaining = ctx && typeof ctx.deadline === 'number' ? ctx.deadline - Date.now() : 6000;
+    if (remaining <= 0) fail('TIMEOUT', '播放解析已超时');
+    const res = await hg.http.fetch({ url, headers: Object.assign({ Range: 'bytes=0-65535' }, streamHeaders()), responseType: 'bytes', timeoutMs: Math.min(6000, remaining), retry: 0, maxBytes: 65536, signal: ctx && ctx.signal });
+    if (ctx && ctx.signal && ctx.signal.aborted) fail('CANCELLED', '调用已取消');
+    if (!res.ok) fail(res.status === 429 ? 'RATE_LIMITED' : 'UPSTREAM_ERROR', '视频头部请求失败（HTTP ' + res.status + '），请稍后重试');
+    // 未从字节零开始的部分响应不能按文件头解释。
+    const range = res.headers && res.headers['content-range'];
+    if (res.status === 206 && range && !/^bytes 0-\d+\/\d+$/i.test(range)) fail('UPSTREAM_ERROR', '视频头部范围响应不正确，请重试');
+    const info = mp4Codec(res.data);
+    codecDiagnostic('head', { status: res.status, bytes: res.data.length, codec: info ? info.codec : 'unknown', profile: info && info.profile || null, depth: info && info.depth || null });
+    return info;
+  }
+
+  async function selectStreams(urls, params, ctx, asGuest) {
+    const usable = [], unknown = [];
+    let blocked = null, probeError = null;
+    const codecs = params && params.codecs || hg.env && hg.env.media && hg.env.media.codecs || [];
+    codecDiagnostic('candidates', { count: urls.length, limit: Math.min(urls.length, 4), h264: codecs.indexOf('h264') >= 0, hevc: codecs.indexOf('hevc') >= 0 });
+    // 最多四个公开候选、每个最多 64 KiB；不猜测路径或请求受限高清页。
+    for (let i = 0; i < Math.min(urls.length, 4); i++) {
+      const u = absUrl(urls[i]), format = guessFormat(u);
+      let info = null;
+      if (format === 'progressive') {
+        try { info = await probeCodec(u, ctx); }
+        catch (e) {
+          codecDiagnostic('probe-error', { candidate: i + 1, code: e && ['NETWORK', 'UPSTREAM_ERROR', 'TIMEOUT', 'CANCELLED', 'RATE_LIMITED', 'UNSUPPORTED', 'INVALID_ARGUMENT'].indexOf(e.code) >= 0 ? e.code : 'INTERNAL' });
+          if (!e || ['NETWORK', 'UPSTREAM_ERROR'].indexOf(e.code) < 0) throw e;
+          probeError = probeError || e;
+          continue;
+        }
+      }
+      const incompatible = info && (info.codec === 'hevc' ? codecs.indexOf('hevc') < 0 :
+        [110, 122, 244].indexOf(info.profile) >= 0 || info.depth > 8);
+      codecDiagnostic('candidate', { candidate: i + 1, format: format, codec: info ? info.codec : 'unknown', profile: info && info.profile || null, depth: info && info.depth || null, decision: incompatible ? 'blocked' : info ? 'metadata' : 'unverified' });
+      if (incompatible) { blocked = blocked || info; continue; }
+      const stream = { url: u, kind: 'media', format: format, headers: streamHeaders(), label: (asGuest ? '游客线路' : '线路') + ' ' + (i + 1) };
+      if (info) stream.codec = info.codec;
+      const confirmed = info && (info.codec === 'hevc' || info.depth === 8 && [66, 77, 88, 100].indexOf(info.profile) >= 0);
+      (confirmed ? usable : unknown).push(stream);
+      // 首个已验证兼容候选即足够；其余旧签名不应拖慢或破坏正常首播。
+      if (usable.length) break;
+    }
+    codecDiagnostic('selection', { confirmed: usable.length, unknown: unknown.length, blocked: !!blocked, probeError: !!probeError, outcome: usable.length ? 'confirmed' : unknown.length ? 'unverified' : probeError ? 'probe-error' : 'unsupported' });
+    if (usable.length) return usable;
+    // 不把另一条已知坏地址的结论传给未知候选；按原有未知媒体路径交播放器尝试。
+    // NETWORK/UPSTREAM_ERROR 仅在没有可返回候选时传播；取消/超时/权限等早已原样终止。
+    if (unknown.length) return unknown;
+    if (probeError) throw probeError;
+    if (blocked) {
+      const name = blocked.codec === 'hevc' ? 'HEVC' : 'H.264 ' + (blocked.profile === 110 ? 'High 10' : 'profile ' + blocked.profile);
+      fail('UNSUPPORTED', '当前内置播放路径不支持此视频的 ' + name + (blocked.depth ? '（' + blocked.depth + ' 位）' : '') + '。已检查的公开地址中未找到已确认兼容的版本；可在站点查看是否有获准访问的 H.264 8 位或 HEVC 版本，或在播放设置中换源。重试同一地址不能改变编码');
+    }
+    fail('UPSTREAM_CHANGED', '未取得可用播放地址');
   }
 
   function streamHeaders() {
@@ -622,8 +698,11 @@ export default function (hg) {
           fail('UNSUPPORTED', '当前 App 不支持内置网页登录，请安装带 iOS 登录入口的新版 HGhub；游客播放不受影响');
         }
         const epoch = ++accountEpoch;
-        await hg.webview.open({ url: base + '/login.php', title: '91porn 登录 · ' + new URL(base).hostname,
-          doneWhen: { urlPrefix: base + '/index.php', cookieNames: ['CLIPSHARE'] }, timeoutSec: 600 });
+        const manual = hg.env.features.includes('webview.manual-completion');
+        const doneWhen = { urlPrefix: base + '/index.php', cookieNames: ['CLIPSHARE'] };
+        if (manual) doneWhen.manual = true;
+        await hg.webview.open({ url: base + '/login.php', title: manual ? '临时窗口：重新登录并完成验证后点完成' : '91porn 登录 · ' + new URL(base).hostname,
+          doneWhen, timeoutSec: 600 });
         if (ctx && ctx.signal && ctx.signal.aborted) fail('CANCELLED', '登录已取消');
         const user = await readAccount(base, ctx);
         if (epoch !== accountEpoch || (ctx && ctx.signal && ctx.signal.aborted)) fail('CANCELLED', '账号操作已更新，请重试');
@@ -745,8 +824,14 @@ export default function (hg) {
         const pageUrl = videoUrl(vk);
         // 0) 两小时内解析过的地址直接复用：不重开作品页，也就不会再消耗账号当日额度（只存地址，不存 Cookie）
         const cached = await cachedUrl(vk);
-        if (cached) {
-          return { streams: [{ url: cached, kind: 'media', format: guessFormat(cached), headers: streamHeaders(), label: '复用线路（不占额度）' }] };
+        if (cached && (!params || params.reason !== 'refresh')) {
+          try {
+            const streams = await selectStreams([cached], params, ctx, false);
+            return { streams: streams };
+          } catch (e) {
+            // 旧缓存不能绕过校验；已知不兼容时重新读取公开候选，不反复交给播放器。
+            if (!e || e.code !== 'UNSUPPORTED') throw e;
+          }
         }
         let html = await fetchHtml(pageUrl, ctx);
         const verify = accountOriginMem ? verifyGate(html) : '';
@@ -789,13 +874,17 @@ export default function (hg) {
         const signPage = asGuest && guestBase ? guestBase + '/view_video.php?viewkey=' + vk : videoUrl(vk);
         const real = await vlkUrl(html, signPage, ctx, { guest: asGuest, base: asGuest ? guestBase : '' });
         if (real) urls.push(real);
-        // 2) 兜底：strencode2(escape) 解码 + 注释里的 <source>
-        const fb = decodeStrencode(html);
+        // 注释内的旧 source/脚本不是当前候选；包括未闭合注释（余下正文均属注释）。
+        // 输入已由页面请求的 8 MiB maxBytes 约束；这里只做有界的单次剔除，不执行页面脚本。
+        const activeHtml = html.replace(/<!--[\s\S]*?(?:--!?>|$)/g, '');
+        // 2) 兜底：现有 strencode2(escape) 地址提取；不处理注释中的旧调用。
+        const fb = decodeStrencode(activeHtml);
         for (let i = 0; i < fb.length; i++) if (urls.indexOf(fb[i]) < 0) urls.push(fb[i]);
-        // 3) 最后兜底：<source>（多在 HTML 注释里，常为旧节点）
-        const srcRe = /<source src=["']([^"']+\.(?:mp4|m3u8)[^"']*)["']/g;
+        // 3) 当前 HTML source；script/style/textarea/title 中的文本不是 source 节点。
+        const sourceMarkup = activeHtml.replace(/<(script|style|textarea|title)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '');
+        const srcRe = /<source\b[^>]*\bsrc=["']([^"']+\.(?:mp4|m3u8)[^"']*)["']/gi;
         let m;
-        if (!urls.length) while ((m = srcRe.exec(html))) if (urls.indexOf(m[1]) < 0) urls.push(m[1]);
+        while ((m = srcRe.exec(sourceMarkup))) if (urls.indexOf(m[1]) < 0) urls.push(m[1]);
         if (!urls.length) {
           const host = new URL(videoUrl(vk)).hostname;
           // 页面正文摘要：下次再遇到「既不是游客门也不是额度页」的结构，能直接从日志看出站点写了什么，
@@ -825,22 +914,10 @@ export default function (hg) {
             (playerMarkup ? '有播放器标签但没有可用播放地址' : '页面未提供播放器标签或可用播放地址') + '）' +
             (excerpt ? '。页面正文开头：「' + excerpt + '」' : '') + '。尚无证据表明作品已删除');
         }
-        const mp4 = absUrl(urls[0]);
-        if (guessFormat(mp4) === 'progressive') {
-          const profile = await avcProfile(mp4, ctx);
-          if (profile === 110 || profile === 122 || profile === 244) {
-            const e = new hg.PluginError('UNSUPPORTED', '这部视频是 10 位色深（H.264 ' + (profile === 110 ? 'High 10' : 'profile ' + profile) + '），iPhone 的播放器无法解码，站点也没有提供其它清晰度');
-            throw e;
-          }
-        }
-        const finalUrls = urls.map(absUrl);
-        // 缓存首条地址，2 小时内重看同一作品不再请求作品页（额度只按作品页渲染计）
-        if (finalUrls.length) await cacheUrl(vk, finalUrls[0]);
-        return {
-          streams: finalUrls.map(function (u, i) {
-            return { url: u, kind: 'media', format: guessFormat(u), headers: streamHeaders(), label: (asGuest ? '游客线路' : '线路') + ' ' + (i + 1) };
-          }),
-        };
+        const streams = await selectStreams(urls, params, ctx, asGuest);
+        // 只缓存实际选中的兼容候选；未知元数据不伪装为已验证编码。
+        await cacheUrl(vk, streams[0].url);
+        return { streams: streams };
       },
     },
   };

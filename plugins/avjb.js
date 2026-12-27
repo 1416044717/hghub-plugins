@@ -1,7 +1,7 @@
 export const meta = {
   id: 'avjb',
   name: 'AVJB',
-  version: '1.0.1',
+  version: '1.0.3',
   protocol: 1,
   description: 'AVJB（avjb.com）：分类（运行时从站点分类页解析）、搜索、免费视频 HLS 播放。会员/金币/VIP 内容游客无法播放，已在列表中过滤。',
   author: 'community',
@@ -52,8 +52,14 @@ export default function (hg) {
   }
 
   // 只保留游客可播的免费卡片（class 无 private / premium）
-  function parseCards(html) {
-    const doc = hg.html.parse(html);
+  // 搜索页在结果容器外还有“推荐视频”区块（零结果时也在），只读结果容器
+  const SEARCH_BOX = '#list_videos_videos_list_search_result_items';
+  function parseCards(html, search) {
+    let doc = hg.html.parse(html);
+    if (search) {
+      doc = doc.first(SEARCH_BOX);
+      if (!doc) fail('UPSTREAM_CHANGED', '搜索页缺少结果列表');
+    }
     const nodes = doc.select('div.item');
     const items = [];
     const seen = {};
@@ -102,7 +108,7 @@ export default function (hg) {
       first = false;
       if (p > 1 && currentPage(html) !== p) { more = false; break; }   // 越界页回落
       fetched++;
-      const items = parseCards(html);
+      const items = parseCards(html, path.indexOf('/search/') === 0);
       for (let i = 0; i < items.length; i++) {
         const num = items[i].id.split('/')[0];
         if (seen[num]) continue;
@@ -119,7 +125,7 @@ export default function (hg) {
       try {
         const peekHtml = await fetchHtml(SITE + path + (p + 1) + '/', ctx);
         if (peekHtml !== null && currentPage(peekHtml) === p + 1) {
-          const peek = parseCards(peekHtml).filter(function (x) { return !seen[x.id.split('/')[0]]; });
+          const peek = parseCards(peekHtml, path.indexOf('/search/') === 0).filter(function (x) { return !seen[x.id.split('/')[0]]; });
           if (peek.length) next = (p + 1) + '~' + Object.keys(seen).slice(-40).join(',');
         }
       } catch (_) {}
@@ -180,24 +186,32 @@ export default function (hg) {
     function retryable(e) {
       return e && ['NETWORK', 'TIMEOUT', 'UPSTREAM_ERROR', 'UPSTREAM_CHANGED'].indexOf(e.code) >= 0;
     }
-    async function request(url, st, bytes) {
+    async function request(url, st, bytes, stage) {
       cancelled();
       if (!/^https:\/\//i.test(url)) throw new hg.PluginError('NETWORK', '播放资源不是 HTTPS');
       const left = deadline - Date.now();
       if (left <= 0) throw new hg.PluginError('TIMEOUT', '播放线路预检超时');
-      const res = await hg.http.fetch({ url: url, headers: Object.assign({}, st.headers, bytes ? { Range: 'bytes=0-1023' } : {}),
-        responseType: bytes ? 'bytes' : 'text', timeoutMs: Math.min(4000, left),
-        maxBytes: bytes ? 2 * 1024 * 1024 : 256 * 1024, retry: 0, signal: ctx && ctx.signal });
+      const location = '站点播放 CDN（' + new URL(url).hostname + '）' + stage;
+      let res;
+      try {
+        res = await hg.http.fetch({ url: url, headers: Object.assign({}, st.headers, bytes ? { Range: 'bytes=0-1023' } : {}),
+          responseType: bytes ? 'bytes' : 'text', timeoutMs: Math.min(4000, left),
+          maxBytes: bytes ? 2 * 1024 * 1024 : 256 * 1024, retry: 0, signal: ctx && ctx.signal });
+      } catch (e) {
+        cancelled();
+        if (!e || ['NETWORK', 'TIMEOUT'].indexOf(e.code) < 0) throw e;
+        throw new hg.PluginError(e.code, location + (e.code === 'TIMEOUT' ? '请求超时' : '连接失败（网络、代理或 TLS 校验）'));
+      }
       cancelled();
       if (res.url && !/^https:\/\//i.test(res.url)) throw new hg.PluginError('NETWORK', '播放资源重定向到非 HTTPS');
       if (res.status === 401) throw new hg.PluginError('AUTH_REQUIRED', '播放资源需要登录');
       if (res.status === 429) throw new hg.PluginError('RATE_LIMITED', '播放资源请求过于频繁');
-      if (!res.ok) throw new hg.PluginError('UPSTREAM_ERROR', '播放资源 HTTP ' + res.status);
+      if (!res.ok) throw new hg.PluginError('UPSTREAM_ERROR', location + ' HTTP ' + res.status);
       return res;
     }
     async function check(st, url, depth) {
       if (depth > 3) throw new hg.PluginError('UPSTREAM_CHANGED', '播放清单嵌套过深');
-      const res = await request(url, st, false);
+      const res = await request(url, st, false, '清单');
       const body = typeof res.data === 'string' ? res.data.trim() : '';
       if (!/^#EXTM3U(?:\s|$)/.test(body)) throw new hg.PluginError('UPSTREAM_CHANGED', '播放地址未返回 HLS 清单');
       const base = res.url || url, lines = body.split(/\r?\n/);
@@ -217,10 +231,10 @@ export default function (hg) {
       if (!segment) throw new hg.PluginError('UPSTREAM_CHANGED', '播放清单没有媒体资源');
       if (master) return check(st, segment, depth + 1);
       if (key) {
-        const kr = await request(key, st, true);
+        const kr = await request(key, st, true, '密钥');
         if (!kr.data || kr.data.length !== 16) throw new hg.PluginError('UPSTREAM_CHANGED', 'HLS 密钥长度异常');
       }
-      const sr = await request(segment, st, true), data = sr.data;
+      const sr = await request(segment, st, true, '首片'), data = sr.data;
       if (!data || !data.length) throw new hg.PluginError('UPSTREAM_CHANGED', 'HLS 分片为空');
       // 拦截常见的 200 停放/验证页；不把一次取样当作完整解码证明。
       if (!encrypted) {
